@@ -44,11 +44,18 @@ def main():
     target_duration = int(payload.get("duration", 20))
     callback_url = payload["callback_url"]
 
-    # ElevenLabs API Key र Voice ID (लगमा नदेखियोस् भनेर mask गरिएको)
+    # Priority 1: ElevenLabs Credentials (लगमा नदेखियोस् भनेर mask गरिएको)
     el_api_key = (payload.get("elevenlabs_api_key") or "").strip()
     el_voice_id = (payload.get("elevenlabs_voice_id") or "").strip()
     if el_api_key:
         print(f"::add-mask::{el_api_key}")
+
+    # Priority 2: Seed-VC Voice Cloning Credentials
+    seedvc_api_url = (payload.get("seedvc_api_url") or "").strip()
+    seedvc_api_token = (payload.get("seedvc_api_token") or "").strip()
+    seedvc_ref_voice_url = (payload.get("seedvc_ref_voice_url") or "").strip()
+    if seedvc_api_token:
+        print(f"::add-mask::{seedvc_api_token}")
 
     # पुरानो (voiceover='on'/'off', music='auto'/'none') र नयाँ दुवै payload सपोर्ट
     vo_flag = payload.get("voiceover", "on")
@@ -68,7 +75,7 @@ def main():
     os.makedirs("work", exist_ok=True)
 
     try:
-        # १. Voiceover र Auto-SRT बनाउने (पहिले ElevenLabs, क्रेडिट सकिए Free Voice)
+        # १. Voiceover र Auto-SRT बनाउने (ElevenLabs -> Seed-VC -> Free TTS)
         voice_path = "work/voice.mp3"
         srt_path = "work/subtitles.srt"
         full_narration = " ".join(
@@ -87,10 +94,13 @@ def main():
                 srt_path,
                 elevenlabs_api_key=el_api_key,
                 elevenlabs_voice_id=el_voice_id,
+                topic=topic,
+                seedvc_api_url=seedvc_api_url,
+                seedvc_api_token=seedvc_api_token,
+                seedvc_ref_voice_url=seedvc_ref_voice_url,
             )
             if ok:
                 actual_voice_path = voice_path
-                # भिडियोको अवधि अडियोभन्दा छोटो नहोस् (अधिकतम ३५ सेकेन्ड)
                 if audio_dur > 3:
                     final_duration = min(max(audio_dur + 0.5, 10.0), 35.0)
 
@@ -108,7 +118,6 @@ def main():
             normalize_clip(raw_vid, norm_vid, duration=clip_dur, width=1080, height=1920)
             normalized_clips.append(norm_vid)
 
-        # यदि voiceover बन्द थियो भने scenes बाट SRT बनाउने
         if use_subtitles and not os.path.exists(srt_path):
             write_fallback_srt(scenes, clip_dur, srt_path)
 
