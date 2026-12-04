@@ -1,6 +1,7 @@
 import base64
 import os
 import re
+import shutil
 import subprocess
 import requests
 
@@ -163,7 +164,6 @@ def _alignment_to_srt(alignment: dict, max_words: int = 7) -> str:
     idx = 1
     buf = []
     for w_text, st, en in words:
-        # यदि [warm, calm] जस्ता ट्याग शब्दको रूपमा आएमा सबटाइटलमा नदेखाउने
         clean_w = re.sub(r"\[[^\]]*\]", "", w_text).strip()
         if not clean_w:
             continue
@@ -210,7 +210,7 @@ def _generate_with_elevenlabs(
     voice_id: str = "",
     topic: str = "",
 ) -> tuple[bool, float]:
-    """पहिले ElevenLabs v4 (Narration ट्यागसहित) प्रयास गर्छ, नचले Multilingual v2 मा Fallback गर्छ"""
+    """Priority 1: ElevenLabs v4 (Narration ट्यागसहित) -> Multilingual v2"""
     key = (api_key or "").strip()
     if not key:
         return False, 0.0
@@ -225,7 +225,6 @@ def _generate_with_elevenlabs(
     narration_tag = _detect_narration_tag(text, topic)
 
     for model_id in ["eleven_v4", "eleven_multilingual_v2"]:
-        # v4 मा मात्र Expression Tag थप्ने (v2 ले ट्यागलाई शब्दकै रूपमा पढ्न सक्छ)
         narration_text = f"{narration_tag} {text}" if model_id == "eleven_v4" else text
 
         payload = {
@@ -273,6 +272,140 @@ def _generate_with_elevenlabs(
         print(f"[ElevenLabs] Model '{model_id}' failed (HTTP {res.status_code}), trying next...")
 
     return False, 0.0
+
+
+def _download_ref_voice(ref_url: str, dest_path: str) -> bool:
+    """Reference Voice URL बाट अडियो डाउनलोड गर्छ"""
+    try:
+        r = requests.get(ref_url, stream=True, timeout=45)
+        if r.status_code != 200:
+            print(f"[Seed-VC] Reference voice download failed (HTTP {r.status_code})")
+            return False
+        with open(dest_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=65536):
+                if chunk:
+                    f.write(chunk)
+        return os.path.exists(dest_path) and os.path.getsize(dest_path) > 1000
+    except Exception as e:
+        print(f"[Seed-VC] Reference voice download error: {e}")
+        return False
+
+
+def _extract_gradio_audio_path(result) -> str | None:
+    """Gradio API बाट आएको नतिजाबाट अन्तिम अडियो फाइलको बाटो निकाल्छ"""
+    if isinstance(result, str) and os.path.exists(result):
+        return result
+    if isinstance(result, dict):
+        for k in ("path", "name", "url"):
+            val = result.get(k)
+            if isinstance(val, str) and os.path.exists(val):
+                return val
+    if isinstance(result, (list, tuple)):
+        # Seed-VC ले प्रायः (stream_audio, full_audio) पठाउँछ — अन्तिम फाइल पूर्ण अडियो हुन्छ
+        for item in reversed(result):
+            found = _extract_gradio_audio_path(item)
+            if found:
+                return found
+    return None
+
+
+def _convert_with_seedvc(
+    source_audio_path: str,
+    output_mp3_path: str,
+    api_url: str,
+    ref_voice_url: str,
+    api_token: str = "",
+) -> tuple[bool, float]:
+    """Priority 2: Plachtaa/seed-vc (Gradio / HF Space वा Custom HTTP API) मार्फत Voice Clone गर्छ"""
+    endpoint = (api_url or "").strip()
+    ref_src = (ref_voice_url or "").strip()
+    token = (api_token or "").strip()
+
+    if not endpoint or not ref_src:
+        return False, 0.0
+
+    ref_local = "work/seedvc_ref_voice.wav"
+    if ref_src.startswith(("http://", "https://")):
+        if not _download_ref_voice(ref_src, ref_local):
+            return False, 0.0
+    elif os.path.exists(ref_src):
+        ref_local = ref_src
+    else:
+        print("[Seed-VC] Invalid reference voice path/URL.")
+        return False, 0.0
+
+    # स्रोत अडियोलाई WAV मा रूपान्तरण गर्ने (Seed-VC को लागि सबैभन्दा सुरक्षित फर्म्याट)
+    source_wav = "work/seedvc_source.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", source_audio_path, "-ar", "22050", "-ac", "1", source_wav],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    converted_raw = "work/seedvc_converted.wav"
+
+    # (क) यदि Custom REST Endpoint (/convert) हो भने सिधै HTTP POST गर्ने
+    if endpoint.rstrip("/").endswith(("/convert", "/vc", "/infer")):
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        with open(source_wav, "rb") as f_src, open(ref_local, "rb") as f_ref:
+            res = requests.post(
+                endpoint,
+                headers=headers,
+                files={"source": f_src, "target": f_ref},
+                data={
+                    "diffusion_steps": "25",
+                    "length_adjust": "1.0",
+                    "inference_cfg_rate": "0.7",
+                },
+                timeout=180,
+            )
+        if res.status_code != 200 or len(res.content) < 2000:
+            print(f"[Seed-VC REST] Failed (HTTP {res.status_code}): {res.text[:200]}")
+            return False, 0.0
+        with open(converted_raw, "wb") as out_f:
+            out_f.write(res.content)
+    else:
+        # (ख) Gradio API / HuggingFace Space (जस्तै Plachta/Seed-VC वा आफ्नै Gradio URL)
+        from gradio_client import Client, handle_file
+
+        client_kwargs = {}
+        if token:
+            client_kwargs["hf_token"] = token
+
+        try:
+            client = Client(endpoint, **client_kwargs)
+        except TypeError:
+            # नयाँ gradio_client भर्सनमा hf_token को सट्टा token हुन सक्छ
+            client = Client(endpoint, token=token) if token else Client(endpoint)
+
+        result = client.predict(
+            handle_file(source_wav),
+            handle_file(ref_local),
+            25,     # diffusion_steps
+            1.0,    # length_adjust
+            0.7,    # inference_cfg_rate
+            False,  # f0_condition (speech को लागि False)
+            False,  # auto_f0_adjust
+            0,      # semi_tone_shift
+            api_name="/predict",
+        )
+
+        out_file = _extract_gradio_audio_path(result)
+        if not out_file:
+            print(f"[Seed-VC Gradio] Unexpected output format: {result}")
+            return False, 0.0
+        shutil.copyfile(out_file, converted_raw)
+
+    # अन्तिम क्लोन गरिएको अडियोलाई 192k MP3 मा सेभ गर्ने
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", converted_raw, "-c:a", "libmp3lame", "-b:a", "192k", output_mp3_path],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    dur = _probe_duration(output_mp3_path)
+    return (dur > 0.5), dur
 
 
 def _ensure_kokoro_files() -> tuple[str, str]:
@@ -409,6 +542,9 @@ def generate_voice_and_subtitles(
     elevenlabs_api_key: str = "",
     elevenlabs_voice_id: str = "",
     topic: str = "",
+    seedvc_api_url: str = "",
+    seedvc_api_token: str = "",
+    seedvc_ref_voice_url: str = "",
 ) -> tuple[bool, float]:
     clean_text = " ".join((text or "").split()).strip()
     if not clean_text:
@@ -419,7 +555,9 @@ def generate_voice_and_subtitles(
     if gender not in ("male", "female"):
         gender = "male"
 
-    # १. पहिले ElevenLabs (v4 Narration -> Multilingual v2) प्रयास गर्ने
+    # =========================================================================
+    # PRIORITY 1: ElevenLabs (v4 Narration -> Multilingual v2)
+    # =========================================================================
     el_key = (elevenlabs_api_key or os.environ.get("ELEVENLABS_API_KEY", "")).strip()
     el_vid = (elevenlabs_voice_id or os.environ.get("ELEVENLABS_VOICE_ID", "")).strip()
 
@@ -431,20 +569,58 @@ def generate_voice_and_subtitles(
             if ok and dur > 0:
                 print(f"[Voice] Generated {lang_code.upper()} via ElevenLabs (voice={el_vid or ELEVENLABS_DEFAULT_VOICES[gender]})")
                 return True, dur
-            print("[Voice] ElevenLabs credits exhausted or failed -> Switching to Free Voice Engine...")
+            print("[Voice] ElevenLabs unavailable -> Checking Seed-VC Voice Cloning...")
         except Exception as e:
-            print(f"[Voice] ElevenLabs error ({e}) -> Switching to Free Voice Engine...")
+            print(f"[Voice] ElevenLabs error ({e}) -> Checking Seed-VC Voice Cloning...")
 
-    # २. Free Voice Fallback (English को लागि Kokoro-82M)
+    # =========================================================================
+    # बेस अडियो + SRT बनाउने (Kokoro-82M / Edge TTS Sagar-Hemkala)
+    # यही बेस अडियो Seed-VC को इनपुट र नचलेमा Priority 3 Fallback दुवैमा प्रयोग हुन्छ
+    # =========================================================================
+    base_ok, base_dur = False, 0.0
     if lang_code == "en":
         try:
-            ok, dur = _generate_with_kokoro(clean_text, gender, audio_path, srt_path)
-            if ok and dur > 0:
-                print(f"[Voice] Generated English via Kokoro-82M ({KOKORO_VOICES.get(gender)})")
-                return True, dur
+            base_ok, base_dur = _generate_with_kokoro(clean_text, gender, audio_path, srt_path)
+            if base_ok and base_dur > 0:
+                print(f"[Voice] Base English generated via Kokoro-82M ({KOKORO_VOICES.get(gender)})")
         except Exception as e:
-            print(f"[Voice] Kokoro-82M failed, falling back to Edge TTS: {e}")
+            print(f"[Voice] Kokoro-82M failed, using Edge TTS: {e}")
 
-    # ३. Free Voice Fallback (Nepali / Hindi / English Edge TTS)
-    print(f"[Voice] Generating {lang_code.upper()} via Edge TTS ({gender})")
-    return _generate_with_edge_tts(clean_text, lang_code, gender, audio_path, srt_path)
+    if not base_ok or base_dur <= 0:
+        print(f"[Voice] Base {lang_code.upper()} generated via Edge TTS ({gender})")
+        base_ok, base_dur = _generate_with_edge_tts(clean_text, lang_code, gender, audio_path, srt_path)
+
+    if not base_ok or base_dur <= 0:
+        return False, 0.0
+
+    # =========================================================================
+    # PRIORITY 2: Seed-VC Voice Cloning (यदि Settings UI मा API URL र Ref Voice छ भने)
+    # =========================================================================
+    svc_url = (seedvc_api_url or os.environ.get("SEEDVC_API_URL", "")).strip()
+    svc_token = (seedvc_api_token or os.environ.get("SEEDVC_API_TOKEN", "")).strip()
+    svc_ref = (seedvc_ref_voice_url or os.environ.get("SEEDVC_REF_VOICE_URL", "")).strip()
+
+    if svc_url and svc_ref:
+        try:
+            base_backup = audio_path.replace(".mp3", "_base.mp3")
+            shutil.copyfile(audio_path, base_backup)
+            ok_vc, dur_vc = _convert_with_seedvc(
+                base_backup, audio_path, svc_url, svc_ref, api_token=svc_token
+            )
+            if ok_vc and dur_vc > 0:
+                print(f"[Voice] Cloned {lang_code.upper()} successfully via Seed-VC ({svc_url})")
+                return True, dur_vc
+            # Seed-VC असफल भएमा सुरक्षित रूपमा बेस TTS अडियो नै फिर्ता राख्ने
+            shutil.copyfile(base_backup, audio_path)
+            print("[Voice] Seed-VC conversion failed -> Falling back to Free TTS (Sagar/Hemkala/Kokoro).")
+        except Exception as e:
+            if os.path.exists(audio_path.replace(".mp3", "_base.mp3")):
+                shutil.copyfile(audio_path.replace(".mp3", "_base.mp3"), audio_path)
+            print(f"[Voice] Seed-VC error ({e}) -> Falling back to Free TTS (Sagar/Hemkala/Kokoro).")
+    else:
+        print("[Voice] Seed-VC API/Reference Voice not configured in Settings -> Using Free TTS.")
+
+    # =========================================================================
+    # PRIORITY 3: Free TTS Fallback (Sagar / Hemkala / Kokoro)
+    # =========================================================================
+    return True, base_dur
