@@ -316,7 +316,7 @@ def _convert_with_seedvc(
     ref_voice_url: str,
     api_token: str = "",
 ) -> tuple[bool, float]:
-    """Priority 2: Plachtaa/seed-vc (Gradio / HF Space वा Custom HTTP API) मार्फत Voice Clone गर्छ"""
+    """Priority 2: Plachtaa/seed-vc (Gradio / HF Space वा Custom HTTP API) मार्फत प्राकृतिक Voice Clone गर्छ"""
     endpoint = (api_url or "").strip()
     ref_src = (ref_voice_url or "").strip()
     token = (api_token or "").strip()
@@ -354,9 +354,9 @@ def _convert_with_seedvc(
                 headers=headers,
                 files={"source": f_src, "target": f_ref},
                 data={
-                    "diffusion_steps": "25",
+                    "diffusion_steps": "35",
                     "length_adjust": "1.0",
-                    "inference_cfg_rate": "0.7",
+                    "inference_cfg_rate": "0.55",
                 },
                 timeout=180,
             )
@@ -366,7 +366,7 @@ def _convert_with_seedvc(
         with open(converted_raw, "wb") as out_f:
             out_f.write(res.content)
     else:
-        # (ख) Gradio API / HuggingFace Space (जस्तै Plachta/Seed-VC वा आफ्नै Gradio URL)
+        # (ख) Gradio API / HuggingFace Space (Plachta/Seed-VC) — Natural Tuning सहित
         from gradio_client import Client, handle_file
 
         client_kwargs = {}
@@ -376,17 +376,16 @@ def _convert_with_seedvc(
         try:
             client = Client(endpoint, **client_kwargs)
         except TypeError:
-            # नयाँ gradio_client भर्सनमा hf_token को सट्टा token हुन सक्छ
             client = Client(endpoint, token=token) if token else Client(endpoint)
 
         result = client.predict(
             handle_file(source_wav),
             handle_file(ref_local),
-            25,     # diffusion_steps
+            35,     # diffusion_steps (25 बाट 35 — अझै स्मूद र सफा आवाज)
             1.0,    # length_adjust
-            0.7,    # inference_cfg_rate
+            0.55,   # inference_cfg_rate (0.7 बाट 0.55 — रोबोटिकपन घटाएर प्राकृतिक बनाउन)
             False,  # f0_condition (speech को लागि False)
-            False,  # auto_f0_adjust
+            True,   # auto_f0_adjust (तपाईंको आफ्नै प्राकृतिक पिच म्याच गर्न True)
             0,      # semi_tone_shift
             api_name="/predict",
         )
@@ -506,8 +505,9 @@ def _generate_with_edge_tts(
         gender, VOICE_CATALOG[lang_code]["male"]
     )
 
-    rate = "-10%" if lang_code == "ne" else ("-8%" if lang_code == "hi" else "-6%")
-    pitch = "-2Hz" if gender == "male" else "+0Hz"
+    # Seed-VC को लागि सफा बेस अडियो दिन rate सामान्य र pitch 0Hz राखिएको
+    rate = "-4%" if lang_code == "ne" else ("-5%" if lang_code == "hi" else "-4%")
+    pitch = "+0Hz"
 
     raw_sub = srt_path + ".raw"
     cmd = [
@@ -610,7 +610,6 @@ def generate_voice_and_subtitles(
             if ok_vc and dur_vc > 0:
                 print(f"[Voice] Cloned {lang_code.upper()} successfully via Seed-VC ({svc_url})")
                 return True, dur_vc
-            # Seed-VC असफल भएमा सुरक्षित रूपमा बेस TTS अडियो नै फिर्ता राख्ने
             shutil.copyfile(base_backup, audio_path)
             print("[Voice] Seed-VC conversion failed -> Falling back to Free TTS (Sagar/Hemkala/Kokoro).")
         except Exception as e:
