@@ -44,11 +44,18 @@ def main():
     target_duration = int(payload.get("duration", 20))
     callback_url = payload["callback_url"]
 
-    # Priority 1: ElevenLabs Credentials (लगमा नदेखियोस् भनेर mask गरिएको)
-    el_api_key = (payload.get("elevenlabs_api_key") or "").strip()
+    # Priority 1: Multiple ElevenLabs API Keys (Key 1 -> Key 2 -> Key 3)
+    el_api_keys = []
+    raw_keys = payload.get("elevenlabs_api_keys")
+    if isinstance(raw_keys, list):
+        el_api_keys = [str(k).strip() for k in raw_keys if str(k or "").strip()]
+    single_el_key = (payload.get("elevenlabs_api_key") or "").strip()
+    if single_el_key and single_el_key not in el_api_keys:
+        el_api_keys.insert(0, single_el_key)
+
     el_voice_id = (payload.get("elevenlabs_voice_id") or "").strip()
-    if el_api_key:
-        print(f"::add-mask::{el_api_key}")
+    for k in el_api_keys:
+        print(f"::add-mask::{k}")
 
     # Priority 2: Seed-VC Voice Cloning Credentials
     seedvc_api_url = (payload.get("seedvc_api_url") or "").strip()
@@ -57,7 +64,6 @@ def main():
     if seedvc_api_token:
         print(f"::add-mask::{seedvc_api_token}")
 
-    # पुरानो (voiceover='on'/'off', music='auto'/'none') र नयाँ दुवै payload सपोर्ट
     vo_flag = payload.get("voiceover", "on")
     use_voice = vo_flag is True or str(vo_flag).lower() == "on"
 
@@ -75,7 +81,7 @@ def main():
     os.makedirs("work", exist_ok=True)
 
     try:
-        # १. Voiceover र Auto-SRT बनाउने (ElevenLabs -> Seed-VC -> Free TTS)
+        # १. Voiceover र Auto-SRT बनाउने (ElevenLabs Key 1/2/3 -> Seed-VC -> Free TTS)
         voice_path = "work/voice.mp3"
         srt_path = "work/subtitles.srt"
         full_narration = " ".join(
@@ -92,7 +98,8 @@ def main():
                 voice_gender,
                 voice_path,
                 srt_path,
-                elevenlabs_api_key=el_api_key,
+                elevenlabs_api_key=el_api_keys[0] if el_api_keys else "",
+                elevenlabs_api_keys=el_api_keys,
                 elevenlabs_voice_id=el_voice_id,
                 topic=topic,
                 seedvc_api_url=seedvc_api_url,
