@@ -541,6 +541,7 @@ def generate_voice_and_subtitles(
     audio_path: str,
     srt_path: str,
     elevenlabs_api_key: str = "",
+    elevenlabs_api_keys: list[str] | None = None,
     elevenlabs_voice_id: str = "",
     topic: str = "",
     seedvc_api_url: str = "",
@@ -557,22 +558,36 @@ def generate_voice_and_subtitles(
         gender = "male"
 
     # =========================================================================
-    # PRIORITY 1: ElevenLabs (v4 Narration -> Multilingual v2)
+    # PRIORITY 1: ElevenLabs Multi-Key Rotation (Key 1 -> Key 2 -> Key 3)
     # =========================================================================
-    el_key = (elevenlabs_api_key or os.environ.get("ELEVENLABS_API_KEY", "")).strip()
+    el_keys: list[str] = []
+    if elevenlabs_api_keys:
+        for k in elevenlabs_api_keys:
+            ks = (k or "").strip()
+            if ks and ks not in el_keys:
+                el_keys.append(ks)
+
+    for fallback_single in [elevenlabs_api_key, os.environ.get("ELEVENLABS_API_KEY", "")]:
+        ks = (fallback_single or "").strip()
+        if ks and ks not in el_keys:
+            el_keys.append(ks)
+
     el_vid = (elevenlabs_voice_id or os.environ.get("ELEVENLABS_VOICE_ID", "")).strip()
 
-    if el_key:
+    for idx, el_key in enumerate(el_keys, start=1):
         try:
             ok, dur = _generate_with_elevenlabs(
                 clean_text, gender, audio_path, srt_path, el_key, el_vid, topic=topic
             )
             if ok and dur > 0:
-                print(f"[Voice] Generated {lang_code.upper()} via ElevenLabs (voice={el_vid or ELEVENLABS_DEFAULT_VOICES[gender]})")
+                print(f"[Voice] Generated {lang_code.upper()} via ElevenLabs Key #{idx} (voice={el_vid or ELEVENLABS_DEFAULT_VOICES[gender]})")
                 return True, dur
-            print("[Voice] ElevenLabs unavailable -> Checking Seed-VC Voice Cloning...")
+            print(f"[Voice] ElevenLabs Key #{idx} unavailable/quota exhausted -> Trying next key...")
         except Exception as e:
-            print(f"[Voice] ElevenLabs error ({e}) -> Checking Seed-VC Voice Cloning...")
+            print(f"[Voice] ElevenLabs Key #{idx} error ({e}) -> Trying next key...")
+
+    if el_keys:
+        print("[Voice] All ElevenLabs API keys exhausted/failed -> Checking Seed-VC Voice Cloning...")
 
     svc_url = (seedvc_api_url or os.environ.get("SEEDVC_API_URL", "")).strip()
     svc_token = (seedvc_api_token or os.environ.get("SEEDVC_API_TOKEN", "")).strip()
